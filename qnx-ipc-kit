@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""qnx-ipc-kit: scaffold, build, boot and bench a QNX native message-passing
+service in QEMU.
+
+A host-side CLI (Python standard library only) for QNX SDP 8.0:
+
+  qnx-ipc-kit doctor              check SDP, qcc, mkqnximage, QEMU, licence
+  qnx-ipc-kit new <name>          scaffold a message-passing project
+  qnx-ipc-kit build               cross-compile the demo + build QEMU image
+  qnx-ipc-kit run                 boot the image, fix up sshd, wait for SSH
+  qnx-ipc-kit bench [-n N]        round-trip IPC latency (min/p50/p99/max)
+  qnx-ipc-kit sim [-n N]          host-side latency sim (no SDP needed)
+  qnx-ipc-kit stop | status       manage the QEMU guest
+
+The QEMU/SSH flow follows the public QNX 8.0 QEMU tutorial flow
+(mkqnximage --type=qemu, sshd-auth snippets, user-mode networking with
+port 2222 forwarded to the guest sshd, UsePAM-no sshd config started from
+the serial console). QEMU without KVM is software emulation, so bench
+numbers are only comparable within the same setup -- never absolute
+real-time figures.
+
+Environment overrides: QNX_IPC_KIT_SDP (default ~/qnx800),
+QNX_IPC_KIT_VM_DIR (default ~/.qnx-ipc-kit/vm), QNX_IPC_KIT_PORT
+(default 2222), QNX_IPC_KIT_RAM (default 384M).
+SPDX-License-Identifier: MIT
+"""
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+SERVICE_NAME = "ipc-kit"
+DEFAULT_SDP = os.path.expanduser("~/qnx800")
+DEFAULT_VM_DIR = os.path.expanduser("~/.qnx-ipc-kit/vm")
+DEFAULT_PORT = 2222
+DEFAULT_RAM = "384M"
+DEFAULT_CPUS = 2
+
+HIST_EDGES = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
+
+
+# ---------------------------------------------------------------- helpers
+
+def sdp_dir():
+    return os.environ.get("QNX_IPC_KIT_SDP", DEFAULT_SDP)
+
+
+def vm_dir():
+    return os.environ.get("QNX_IPC_KIT_VM_DIR", DEFAULT_VM_DIR)
+
+
+def ssh_port():
+    return int(os.environ.get("QNX_IPC_KIT_PORT", str(DEFAULT_PORT)))
+
+
+def vm_ram():
+    return os.environ.get("QNX_IPC_KIT_RAM", DEFAULT_RAM)
+
+
+def ssh_key():
+    return os.path.expanduser("~/.ssh/qnx_ipc_kit_ed25519")
+
+
+def here():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def run(cmd, check=False, capture=False, timeout=None):
+    """Run a host command; return (returncode, stdout, stderr)."""
+    p = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise RuntimeError("command failed (%d): %s" % (p.returncode, " ".join(cmd)))
+    return p.returncode, (p.stdout if capture else ""), (p.stderr if capture else "")
+
+
+def run_sdp(cmd, check=False, capture=False, timeout=None):
+    """Run a command with the QNX SDP environment sourced."""
+    env_sh = os.path.join(sdp_dir(), "qnxsdp-env.sh")
+    inner = " ".join("'%s'" % c.replace("'", "'\\''") for c in cmd)
+    bash = ["bash", "-c", "source '%s' >/dev/null 2>&1; exec %s" % (env_sh, inner)]
+    return run(bash, check=check, capture=capture, timeout=timeout)
+
+
+def ssh_opts():
+    return ["-i", ssh_key(), "-p", str(ssh_port()),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=10"]
+
+
+def ssh(*args, check=False, capture=False, timeout=120):
+    cmd = ["ssh"] + ssh_opts() + ["root@127.0.0.1"] + list(args)
+    return run(cmd, check=check, capture=capture, timeout=timeout)
+
+
+def scp_to(local, remote, check=True):
+    cmd = (["scp", "-O", "-i", ssh_key(), "-P", str(ssh_port()),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", local, "root@127.0.0.1:%s" % remote])
+    return run(cmd, check=check)
+
+
+def scp_from(remote, local, check=True):
+    cmd = (["scp", "-O", "-i", ssh_key(), "-P", str(ssh_port()),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "root@127.0.0.1:%s" % remote, local])
+    return run(cmd, check=check)
+
+
+def percentile(sorted_samples, p):
+    if not sorted_samples:
+        return 0.0
+    n = len(sorted_samples)
+    idx = p * (n - 1)
+    lo = int(idx)
+    hi = min(lo + 1, n - 1)
+    frac = idx - lo
+    return sorted_samples[lo] * (1.0 - frac) + sorted_samples[hi] * frac
+
+
+def stats_report(samples, target, service=SERVICE_NAME, extra=None):
+    """Build the bench JSON dict (same schema as ipc-client -n)."""
+    s = sorted(samples)
+    n = len(s)
+    mean = sum(s) / n if n else 0.0
+    buckets = {}
+    bounds = HIST_EDGES + [float("inf")]
+    prev = None
+    for edge in bounds:
+        if prev is None:
+            key = "<%g" % edge
+            count = sum(1 for x in s if x < edge)
+        elif edge == float("inf"):
+            key = ">=%g" % HIST_EDGES[-1]
+            count = sum(1 for x in s if x >= HIST_EDGES[-1])
+        else:
+            key = "<%g" % edge
+            count = sum(1 for x in s if prev <= x < edge)
+        buckets[key] = count
+        prev = edge
+    report = {
+        "tool": "qnx-ipc-kit",
+        "target": target,
+        "qnx_version": "8.0.0" if target == "qemu" else None,
+        "service": service,
+        "rounds": n,
+        "unit": "us",
+        "min": s[0] if n else 0.0,
+        "p50": percentile(s, 0.50),
+        "p99": percentile(s, 0.99),
+        "max": s[-1] if n else 0.0,
+        "mean": mean,
+        "histogram_us": buckets,
+    }
+    if extra:
+        report.update(extra)
+    return report
+
+
+def print_stats_text(report):
+    print("bench service=%s rounds=%d unit=%s" %
+          (report["service"], report["rounds"], report["unit"]))
+    print("  min=%.2f p50=%.2f p99=%.2f max=%.2f mean=%.2f" %
+          (report["min"], report["p50"], report["p99"],
+           report["max"], report["mean"]))
+    hist = " ".join("%s:%d" % kv for kv in report["histogram_us"].items())
+    print("  histogram (us): %s" % hist)
+
+
+# ---------------------------------------------------------------- doctor
+
+def _check(label, ok, detail=""):
+    print("  [%s] %s%s" % ("PASS" if ok else "FAIL", label,
+                           (" -- " + detail) if detail else ""))
+    return ok
+
+
+def cmd_doctor(args):
+    print("qnx-ipc-kit doctor (SDP: %s)" % sdp_dir())
+    ok = True
+    ok &= _check("python3 >= 3.8", sys.version_info >= (3, 8),
+                 sys.version.split()[0])
+    ok &= _check("qemu-system-x86_64",
+                 shutil.which("qemu-system-x86_64") is not None)
+    ok &= _check("ssh client", shutil.which("ssh") is not None)
+    ok &= _check("scp client", shutil.which("scp") is not None)
+    env_sh = os.path.join(sdp_dir(), "qnxsdp-env.sh")
+    ok &= _check("SDP install (%s)" % env_sh, os.path.isfile(env_sh))
+    if os.path.isfile(env_sh):
+        rc, out, _ = run_sdp(["which", "qcc"], capture=True)
+        ok &= _check("qcc", rc == 0 and out.strip() != "", out.strip())
+        rc, out, _ = run_sdp(["which", "mkqnximage"], capture=True)
+        ok &= _check("mkqnximage", rc == 0 and out.strip() != "", out.strip())
+        rc, out, _ = run_sdp(["qcc", "-V"], capture=True)
+        ok &= _check("qcc targets include gcc_ntox86_64",
+                     "gcc_ntox86_64" in out, "")
+    lic = [p for p in (os.path.expanduser("~/.qnx/license"),
+                       "/root/.qnx/license")
+           if os.path.isdir(p) and os.listdir(p)]
+    ok &= _check("QNX licence deployed (~/.qnx/license)", bool(lic),
+                 lic[0] if lic else "no licence files found")
+    try:
+        rc, out, _ = run(["df", "--output=avail", "-B1",
+                          os.path.expanduser("~")], capture=True)
+        free_gb = int(out.strip().splitlines()[-1]) / 1e9
+        ok &= _check("disk free >= 3 GB", free_gb >= 3, "%.1f GB free" % free_gb)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/proc/meminfo") as fh:
+            mem = dict((l.split(":")[0], int(l.split()[1]))
+                       for l in fh if ":" in l)
+        ok &= _check("RAM available >= 300 MB for a 384M guest",
+                     mem.get("MemAvailable", 0) >= 300 * 1024,
+                     "%d MB available" % (mem.get("MemAvailable", 0) // 1024))
+    except OSError:
+        pass
+    print("doctor: %s" % ("OK -- ready to build" if ok else
+                          "NOT READY -- fix the FAIL lines above"))
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- sim
+
+def cmd_sim(args):
+    """Host-side round-trip latency sim (no SDP/QNX needed).
+
+    Two threads pass an 8-byte request and a 4-byte reply over a Unix
+    socketpair, measuring the same per-round-trip latency the QNX bench
+    measures. Only useful for testing the report format and the CLI;
+    host numbers say nothing about QNX.
+    """
+    import socket as _socket
+    import struct
+    import threading
+
+    rounds = args.rounds
+    a, b = _socket.socketpair()
+    stop = threading.Event()
+
+    def server():
+        while not stop.is_set():
+            try:
+                data = b.recv(8)
+            except OSError:
+                return
+            if len(data) < 8:
+                return
+            x, y = struct.unpack("<ii", data)
+            b.sendall(struct.pack("<i", x + y))
+
+    t = threading.Thread(target=server, daemon=True)
+    t.start()
+    samples = []
+    for i in range(rounds):
+        t0 = time.perf_counter_ns()
+        a.sendall(struct.pack("<ii", i, 1))
+        data = a.recv(4)
+        t1 = time.perf_counter_ns()
+        if len(data) != 4 or struct.unpack("<i", data)[0] != i + 1:
+            print("sim: bad reply at round %d" % i, file=sys.stderr)
+            return 1
+        samples.append((t1 - t0) / 1000.0)
+    stop.set()
+    a.close()
+    b.close()
+    report = stats_report(samples, "host-sim", extra={"note": "host-only simulation, not QNX"})
+    print_stats_text(report)
+    if args.json:
+        with open(args.json, "w") as fh:
+            json.dump(report, fh, indent=2)
+        print("wrote %s" % args.json)
+    return 0
+
+
+# ---------------------------------------------------------------- new
+
+def cmd_new(args):
+    dest = os.path.abspath(args.name)
+    if os.path.exists(dest):
+        print("qnx-ipc-kit: %s already exists" % dest, file=sys.stderr)
+        return 1
+    src = os.path.join(here(), "ipc")
+    os.makedirs(os.path.join(dest, "ipc"))
+    for fn in ("server.c", "client.c", "Makefile"):
+        shutil.copy(os.path.join(src, fn), os.path.join(dest, "ipc", fn))
+    with open(os.path.join(dest, "README.md"), "w") as fh:
+        fh.write("# %s\n\nMessage-passing service scaffolded by qnx-ipc-kit.\n\n"
+                 "Build (needs QNX SDP 8.0):\n\n```\nsource ~/qnx800/qnxsdp-env.sh\n"
+                 "make -C ipc\n```\n\nThen use `qnx-ipc-kit build` / `run` / `bench` "
+                 "from the qnx-ipc-kit checkout.\n" % args.name)
+    print("scaffolded %s (ipc/server.c, ipc/client.c, ipc/Makefile)" % dest)
+    return 0
+
+
+# ---------------------------------------------------------------- build
+
+def ensure_ssh_key():
+    key = ssh_key()
+    if not os.path.isfile(key):
+        os.makedirs(os.path.dirname(key), exist_ok=True)
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],
+            check=True)
+        print("generated ssh key %s" % key)
+    return key
+
+
+SSHD_AUTH_IFS = (
+    "procmgr_symlink /system/bin/sshd-session /usr/libexec/sshd-session\n"
+    "procmgr_symlink /system/bin/sshd-auth /usr/libexec/sshd-auth\n"
+)
+SSHD_AUTH_FILES = "bin/sshd-auth=usr/libexec/sshd-auth\n"
+
+
+def cmd_build(args):
+    vmdir = os.path.abspath(args.image_dir or vm_dir())
+    if not os.path.isfile(os.path.join(sdp_dir(), "qnxsdp-env.sh")):
+        print("qnx-ipc-kit: no SDP at %s -- run doctor, install SDP first"
+              % sdp_dir(), file=sys.stderr)
+        return 1
+    # 1. cross-compile the demo
+    print("== cross-compiling ipc demo ==")
+    rc, _, _ = run_sdp(["make", "-C", os.path.join(here(), "ipc")],
+                       check=False)
+    if rc != 0:
+        print("qnx-ipc-kit: qcc build failed", file=sys.stderr)
+        return 1
+    # 2. build the QEMU image (mkqnximage refuses a non-empty directory)
+    key = ensure_ssh_key()
+    os.makedirs(vmdir, exist_ok=True)
+    if os.listdir(vmdir):
+        print("qnx-ipc-kit: image dir %s is not empty; refusing (use a "
+              "fresh dir or delete it)" % vmdir, file=sys.stderr)
+        return 1
+    print("== building QEMU image in %s ==" % vmdir)
+    rc, _, _ = run_sdp(
+        ["mkqnximage", "--type=qemu", "--arch=x86_64",
+         "--hostname=qnx-ipc-kit", "--ssh-ident=%s.pub" % key,
+         "--noprompt", "--build"],
+        check=False, timeout=600)
+    if rc != 0:
+        print("qnx-ipc-kit: mkqnximage failed", file=sys.stderr)
+        return 1
+    # 3. add the sshd-auth snippets (stock sshd refuses to start without
+    #    them) and rebuild. Options are remembered in local/options.
+    snip = os.path.join(vmdir, "local", "snippets")
+    os.makedirs(snip, exist_ok=True)
+    with open(os.path.join(snip, "ifs_env.custom"), "a") as fh:
+        fh.write(SSHD_AUTH_IFS)
+    with open(os.path.join(snip, "system_files.custom"), "a") as fh:
+        fh.write(SSHD_AUTH_FILES)
+    print("== rebuilding image with sshd-auth snippets ==")
+    rc, _, _ = run_sdp(["mkqnximage", "--build"], check=False, timeout=600)
+    if rc != 0:
+        print("qnx-ipc-kit: mkqnximage rebuild failed", file=sys.stderr)
+        return 1
+    print("image ready: %s/output/ifs.bin" % vmdir)
+    return 0
+
+
+# ---------------------------------------------------------------- run
+
+QEMU_CMD = [
+    "qemu-system-x86_64",
+    "-smp", str(DEFAULT_CPUS), "-cpu", "max", "-m", None,  # -m filled in
+    "-drive", None,  # filled in: file=<vm>/output/disk-qemu.vmdk,if=ide,id=drv0
+    "-netdev", None,  # filled in: user,id=net0,hostfwd=tcp::PORT-:22
+    "-device", "virtio-net-pci,netdev=net0",
+    "-object", "rng-random,filename=/dev/urandom,id=rng0",
+    "-device", "virtio-rng-pci,rng=rng0",
+    "-kernel", None,  # filled in: <vm>/output/ifs.bin
+    "-chardev", None,  # filled in: socket,id=ser0,path=...,server=on,wait=off,logfile=...
+    "-serial", "chardev:ser0",
+    "-monitor", "none",
+    "-display", "none",
+    "-pidfile", None,  # filled in
+    "-daemonize",
+]
+
+# Console setup for sshd (run once per boot; /data survives reboot, the
+# running sshd does not). Written for the QNX console, one line at a time.
+SSHD_SETUP_LINES = [
+    "mkdir -p /data/home/root/.ssh /data/var/ssh",
+    "cat > /data/home/root/sshd_nopam.conf <<'EOF'",
+    "HostKey /data/var/ssh/ssh_host_ed25519_key",
+    "UsePAM no",
+    "PasswordAuthentication no",
+    "PidFile none",
+    "AuthorizedKeysFile .ssh/authorized_keys",
+    "Subsystem sftp /system/bin/sftp-server",
+    "SshdSessionPath /system/bin/sshd-session",
+    "PermitUserEnvironment yes",
+    "EOF",
+    "cat > /data/home/root/.ssh/environment <<'EOF'",
+    "PATH=/proc/boot:/system/bin",
+    "EOF",
+    "chmod 600 /data/home/root/.ssh/environment",
+    "cat > /data/home/root/start_ssh.sh <<'EOF'",
+    "/system/bin/sshd -D -e -f /data/home/root/sshd_nopam.conf > /tmp/sshd.log 2>&1 &",
+    "EOF",
+    "sh /data/home/root/start_ssh.sh",
+    "grep -c UsePAM /data/home/root/sshd_nopam.conf",
+]
+
+
+def qemu_pidfile(vmdir):
+    return os.path.join(vmdir, "output", "qemu.pid")
+
+
+def qemu_running(vmdir):
+    pf = qemu_pidfile(vmdir)
+    if not os.path.isfile(pf):
+        return False
+    try:
+        with open(pf) as fh:
+            pid = int(fh.read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def wait_for_serial_prompt(vmdir, timeout=240):
+    """Wait for the QNX console '#' prompt on the serial socket."""
+    sock_path = os.path.join(vmdir, "output", "serial.sock")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(sock_path):
+            break
+        time.sleep(1)
+    if not os.path.exists(sock_path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    try:
+        s.connect(sock_path)
+    except OSError:
+        return None
+    buf = b""
+    while time.time() < deadline:
+        try:
+            chunk = s.recv(4096)
+        except socket.timeout:
+            chunk = b""
+        if chunk:
+            buf += chunk
+        if buf.rstrip().endswith(b"#"):
+            return s
+        time.sleep(0.2)
+    s.close()
+    return None
+
+
+def serial_send(s, lines, settle=0.15):
+    for line in lines:
+        s.sendall((line + "\n").encode())
+        time.sleep(settle)
+    # drain whatever the console echoed
+    s.settimeout(2)
+    try:
+        while s.recv(4096):
+            pass
+    except socket.timeout:
+        pass
+
+
+def ensure_ssh(vmdir, timeout=180):
+    """Boot-time sshd fix-up over the serial console, then probe SSH."""
+    s = wait_for_serial_prompt(vmdir)
+    if s is None:
+        print("qnx-ipc-kit: no serial console prompt", file=sys.stderr)
+        return False
+    serial_send(s, SSHD_SETUP_LINES)
+    s.close()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rc, _, _ = ssh("uname", "-a", timeout=15)
+        if rc == 0:
+            print("qnx-ipc-kit: ssh ready on 127.0.0.1:%d" % ssh_port())
+            return True
+        time.sleep(3)
+    print("qnx-ipc-kit: ssh did not come up; see %s/output/serial.log"
+          % vmdir, file=sys.stderr)
+    return False
+
+
+def cmd_run(args):
+    vmdir = os.path.abspath(args.image_dir or vm_dir())
+    ifs = os.path.join(vmdir, "output", "ifs.bin")
+    disk = os.path.join(vmdir, "output", "disk-qemu.vmdk")
+    if not os.path.isfile(ifs) or not os.path.isfile(disk):
+        print("qnx-ipc-kit: no image in %s -- run build first" % vmdir,
+              file=sys.stderr)
+        return 1
+    if qemu_running(vmdir):
+        print("qnx-ipc-kit: VM already running")
+    else:
+        cmd = list(QEMU_CMD)
+        cmd[cmd.index("-m") + 1] = vm_ram()
+        cmd[cmd.index("-drive") + 1] = \
+            "file=%s,if=ide,id=drv0" % disk
+        cmd[cmd.index("-netdev") + 1] = \
+            "user,id=net0,hostfwd=tcp::%d-:22" % ssh_port()
+        cmd[cmd.index("-kernel") + 1] = ifs
+        cmd[cmd.index("-chardev") + 1] = (
+            "socket,id=ser0,path=%s,server=on,wait=off,logfile=%s" %
+            (os.path.join(vmdir, "output", "serial.sock"),
+             os.path.join(vmdir, "output", "serial.log")))
+        cmd[cmd.index("-pidfile") + 1] = qemu_pidfile(vmdir)
+        print("== booting QEMU (guest %s, ssh 127.0.0.1:%d) =="
+              % (vm_ram(), ssh_port()))
+        rc, _, _ = run(cmd, check=False, timeout=120)
+        if rc != 0 or not qemu_running(vmdir):
+            print("qnx-ipc-kit: QEMU failed to start", file=sys.stderr)
+            return 1
+    if not ensure_ssh(vmdir):
+        return 1
+    rc, out, _ = ssh("uname", "-a", capture=True, timeout=30)
+    print(out.strip())
+    return 0
+
+
+# ---------------------------------------------------------------- bench
+
+def cmd_bench(args):
+    vmdir = os.path.abspath(args.image_dir or vm_dir())
+    rounds = args.rounds
+    if not qemu_running(vmdir):
+        print("qnx-ipc-kit: VM not running -- starting it")
+        if cmd_run(args) != 0:
+            return 1
+    rc, _, _ = ssh("true", timeout=15)
+    if rc != 0:
+        print("qnx-ipc-kit: ssh not reachable -- run `run` first",
+              file=sys.stderr)
+        return 1
+    bindir = os.path.join(here(), "ipc", "build", "x86_64")
+    server = os.path.join(bindir, "ipc-server")
+    client = os.path.join(bindir, "ipc-client")
+    for f in (server, client):
+        if not os.path.isfile(f):
+            print("qnx-ipc-kit: %s missing -- run build first" % f,
+                  file=sys.stderr)
+            return 1
+    print("== copying demo binaries to the guest ==")
+    scp_to(server, "/tmp/ipc-server")
+    scp_to(client, "/tmp/ipc-client")
+    print("== starting ipc-server in the guest ==")
+    ssh("nohup /tmp/ipc-server > /tmp/ipc-server.log 2>&1 &", timeout=15)
+    time.sleep(2)
+    rc, out, _ = ssh("cat /tmp/ipc-server.log", capture=True, timeout=15)
+    print(out.strip())
+    print("== bench: %d round-trips ==" % rounds)
+    rc, out, err = ssh("/tmp/ipc-client -n %d -o /tmp/bench.json" % rounds,
+                       capture=True, timeout=600)
+    if rc != 0:
+        print("qnx-ipc-kit: bench failed in the guest: %s" % err,
+              file=sys.stderr)
+        return 1
+    print(out.strip())
+    ssh("/tmp/ipc-client -q", timeout=15)
+    local_json = args.json or os.path.join(os.getcwd(), "bench.json")
+    scp_from("/tmp/bench.json", local_json)
+    with open(local_json) as fh:
+        report = json.load(fh)
+    print_stats_text(report)
+    print("wrote %s" % local_json)
+    print("NOTE: QEMU without KVM is software emulation; these numbers are")
+    print("only comparable within this same setup, not absolute real-time")
+    print("figures. Re-run to compare builds, not to quote microseconds.")
+    return 0
+
+
+def cmd_stop(args):
+    vmdir = os.path.abspath(args.image_dir or vm_dir())
+    if not qemu_running(vmdir):
+        print("qnx-ipc-kit: VM not running")
+        return 0
+    pf = qemu_pidfile(vmdir)
+    with open(pf) as fh:
+        pid = int(fh.read().strip())
+    try:
+        os.kill(pid, 15)
+        for _ in range(20):
+            time.sleep(0.5)
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+        else:
+            os.kill(pid, 9)
+    except OSError:
+        pass
+    if os.path.isfile(pf):
+        os.remove(pf)
+    print("qnx-ipc-kit: VM stopped")
+    return 0
+
+
+def cmd_status(args):
+    vmdir = os.path.abspath(args.image_dir or vm_dir())
+    print("VM dir: %s" % vmdir)
+    print("state: %s" % ("running" if qemu_running(vmdir) else "stopped"))
+    rc, _, _ = ssh("true", timeout=10)
+    print("ssh: %s" % ("reachable" if rc == 0 else "unreachable"))
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="qnx-ipc-kit",
+        description="Scaffold, build, boot and bench a QNX message-passing "
+                    "service in QEMU (QNX SDP 8.0).")
+    p.add_argument("--version", action="version", version="qnx-ipc-kit " + VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pd = sub.add_parser("doctor", help="check SDP, toolchain, QEMU, licence")
+    pd.set_defaults(func=cmd_doctor)
+
+    ps = sub.add_parser("sim", help="host-side latency sim (no SDP needed)")
+    ps.add_argument("-n", "--rounds", type=int, default=1000)
+    ps.add_argument("--json", default=None)
+    ps.set_defaults(func=cmd_sim)
+
+    pn = sub.add_parser("new", help="scaffold a message-passing project")
+    pn.add_argument("name")
+    pn.set_defaults(func=cmd_new)
+
+    pb = sub.add_parser("build", help="cross-compile demo + build QEMU image")
+    pb.add_argument("--image-dir", default=None)
+    pb.set_defaults(func=cmd_build)
+
+    pr = sub.add_parser("run", help="boot the image and wait for SSH")
+    pr.add_argument("--image-dir", default=None)
+    pr.set_defaults(func=cmd_run)
+
+    pe = sub.add_parser("bench", help="measure IPC round-trip latency")
+    pe.add_argument("-n", "--rounds", type=int, default=1000)
+    pe.add_argument("--image-dir", default=None)
+    pe.add_argument("--json", default=None)
+    pe.set_defaults(func=cmd_bench)
+
+    pt = sub.add_parser("stop", help="stop the QEMU guest")
+    pt.add_argument("--image-dir", default=None)
+    pt.set_defaults(func=cmd_stop)
+
+    pa = sub.add_parser("status", help="show VM and SSH state")
+    pa.add_argument("--image-dir", default=None)
+    pa.set_defaults(func=cmd_status)
+
+    args = p.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
