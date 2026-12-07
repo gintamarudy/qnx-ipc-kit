@@ -32,6 +32,14 @@ fi
 CLT="$HOME/qnx/qnxsoftwarecenter/qnxsoftwarecenter_clt"
 [[ -x "$CLT" ]] || { echo "Software Center CLI not found at $CLT" >&2; exit 1; }
 
+# Always shred the options file and scrub logs on exit, even if a step
+# fails (set -e would otherwise skip the cleanup at the end of the script).
+cleanup() {
+  find "$HOME/.qnx" "$HOME/qnx" /root/.qnx -name '*.log' -delete 2>/dev/null || true
+  shred -u "$OPTS" 2>/dev/null || rm -f "$OPTS"
+}
+trap cleanup EXIT
+
 FREE_GB=$(df --output=avail -BG "$HOME" | tail -1 | tr -dc '0-9')
 if [[ "$FREE_GB" -lt 7 ]]; then
   echo "need >= 7 GB free in $HOME, have ${FREE_GB} GB" >&2
@@ -41,6 +49,19 @@ fi
 echo "== syncing licence keys from myQNX =="
 "$CLT" "@$OPTS" -syncLicenseKeys
 "$CLT" "@$OPTS" -activateAll
+
+# The Software Center runs under Java, whose user.home is /root when this
+# script runs as root, so activated keys land in /root/.qnx/license/.
+# qcc (native) reads $HOME/.qnx/license/ instead -- copy the activated
+# keys there or qcc reports "no valid license" (hit 7 Dec 2026).
+for licdir in /root/.qnx/license "$HOME/.qnx/license"; do
+  if [[ -s "$licdir/licenses" ]]; then
+    mkdir -p "$HOME/.qnx/license"
+    cp "$licdir/licenses" "$HOME/.qnx/license/licenses"
+    chmod 600 "$HOME/.qnx/license/licenses"
+    break
+  fi
+done
 
 echo "== installing QNX SDP 8.0 baseline into $HOME/qnx800 =="
 "$CLT" "@$OPTS" -cleanInstall -mirrorBaseline qnx800 \

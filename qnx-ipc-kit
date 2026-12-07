@@ -71,20 +71,21 @@ def here():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def run(cmd, check=False, capture=False, timeout=None):
+def run(cmd, check=False, capture=False, timeout=None, cwd=None):
     """Run a host command; return (returncode, stdout, stderr)."""
-    p = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout)
+    p = subprocess.run(cmd, capture_output=capture, text=True,
+                       timeout=timeout, cwd=cwd)
     if check and p.returncode != 0:
         raise RuntimeError("command failed (%d): %s" % (p.returncode, " ".join(cmd)))
     return p.returncode, (p.stdout if capture else ""), (p.stderr if capture else "")
 
 
-def run_sdp(cmd, check=False, capture=False, timeout=None):
+def run_sdp(cmd, check=False, capture=False, timeout=None, cwd=None):
     """Run a command with the QNX SDP environment sourced."""
     env_sh = os.path.join(sdp_dir(), "qnxsdp-env.sh")
     inner = " ".join("'%s'" % c.replace("'", "'\\''") for c in cmd)
     bash = ["bash", "-c", "source '%s' >/dev/null 2>&1; exec %s" % (env_sh, inner)]
-    return run(bash, check=check, capture=capture, timeout=timeout)
+    return run(bash, check=check, capture=capture, timeout=timeout, cwd=cwd)
 
 
 def ssh_opts():
@@ -200,9 +201,11 @@ def cmd_doctor(args):
         ok &= _check("qcc", rc == 0 and out.strip() != "", out.strip())
         rc, out, _ = run_sdp(["which", "mkqnximage"], capture=True)
         ok &= _check("mkqnximage", rc == 0 and out.strip() != "", out.strip())
-        rc, out, _ = run_sdp(["qcc", "-V"], capture=True)
+        rc, out, err = run_sdp(["qcc", "-V"], capture=True)
+        # NOTE: qcc -V prints the target list to stderr, not stdout
+        # (validated 7 Dec 2026 against real SDP 8.0 qcc).
         ok &= _check("qcc targets include gcc_ntox86_64",
-                     "gcc_ntox86_64" in out, "")
+                     "gcc_ntox86_64" in out + err, "")
     lic = [p for p in (os.path.expanduser("~/.qnx/license"),
                        "/root/.qnx/license")
            if os.path.isdir(p) and os.listdir(p)]
@@ -342,11 +345,14 @@ def cmd_build(args):
               "fresh dir or delete it)" % vmdir, file=sys.stderr)
         return 1
     print("== building QEMU image in %s ==" % vmdir)
+    # NOTE: mkqnximage works on the CURRENT directory (it refuses a
+    # non-empty dir that is not an image dir), so run it with cwd=vmdir
+    # (validated 7 Dec 2026 against real SDP 8.0 mkqnximage).
     rc, _, _ = run_sdp(
         ["mkqnximage", "--type=qemu", "--arch=x86_64",
          "--hostname=qnx-ipc-kit", "--ssh-ident=%s.pub" % key,
          "--noprompt", "--build"],
-        check=False, timeout=600)
+        check=False, timeout=600, cwd=vmdir)
     if rc != 0:
         print("qnx-ipc-kit: mkqnximage failed", file=sys.stderr)
         return 1
@@ -359,7 +365,8 @@ def cmd_build(args):
     with open(os.path.join(snip, "system_files.custom"), "a") as fh:
         fh.write(SSHD_AUTH_FILES)
     print("== rebuilding image with sshd-auth snippets ==")
-    rc, _, _ = run_sdp(["mkqnximage", "--build"], check=False, timeout=600)
+    rc, _, _ = run_sdp(["mkqnximage", "--build"], check=False,
+                       timeout=600, cwd=vmdir)
     if rc != 0:
         print("qnx-ipc-kit: mkqnximage rebuild failed", file=sys.stderr)
         return 1
@@ -444,6 +451,14 @@ def wait_for_serial_prompt(vmdir, timeout=240):
     try:
         s.connect(sock_path)
     except OSError:
+        return None
+    # The ksh login shell on the serial console only prints its prompt
+    # after receiving input -- nudge it with a newline. Passive waiting
+    # never sees '#' (validated 7 Dec 2026 against a live QNX 8.0 guest).
+    try:
+        s.sendall(b"\n")
+    except OSError:
+        s.close()
         return None
     buf = b""
     while time.time() < deadline:

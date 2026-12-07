@@ -64,8 +64,22 @@ Environment overrides: `QNX_IPC_KIT_SDP` (default `~/qnx800`),
 - **ipc-client** attaches with `name_open`, sends one request, or (with
   `-n N`) runs N round-trips, timing each with
   `clock_gettime(CLOCK_MONOTONIC)` around `MsgSend`, and prints latency
-  statistics. Both processes run at fixed FIFO priority 10 (`setprio`)
-  so numbers are stable within a setup.
+  statistics. Both processes run at fixed FIFO priority 10 (`SchedSet`,
+  `SCHED_FIFO`) so numbers are stable within a setup.
+
+## Measured results (7 Dec 2026, real QEMU runs)
+
+Setup: QNX SDP 8.0.0, QEMU 8.2.2 (TCG, no KVM), guest 256 MB,
+`./qnx-ipc-kit bench -n 1000` (1000 round-trips, microseconds).
+
+| Run | min | p50 | p99 | max | mean | <100 us |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 54.99 | 58.50 | 103.36 | 512.88 | 61.60 | 988/1000 |
+| 2 (busy host) | 50.51 | 72.73 | 2883.77 | 7989.83 | 171.07 | 829/1000 |
+
+The median is stable (~59–73 us); the tail moves with host load —
+that is the emulation talking, not the IPC path. Full JSON reports:
+`bench-20261207-1000.json`, `bench-20261207-1000-run2.json`.
 
 ## Reading the numbers honestly
 
@@ -82,7 +96,7 @@ codelab explains why.
 | QNX SDP 8.0, `qcc -Vgcc_ntox86_64` | `ipc/Makefile`, `qnx-ipc-kit build` |
 | `mkqnximage --type=qemu --arch=x86_64` | `qnx-ipc-kit build` |
 | Neutrino message passing (`name_attach`, `name_open`, `MsgSend`, `MsgReceive`, `MsgReply`, `MsgError`) | `ipc/server.c`, `ipc/client.c` |
-| `setprio` (SCHED_FIFO priorities) | `ipc/server.c`, `ipc/client.c` |
+| `SchedSet` (`SCHED_FIFO` priorities) | `ipc/server.c`, `ipc/client.c` |
 | QEMU user networking + serial console | `qnx-ipc-kit run` (host port 2222 -> guest sshd) |
 
 ## Repository layout

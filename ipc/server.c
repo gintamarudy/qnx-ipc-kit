@@ -6,9 +6,12 @@
  * then exits. Built with: qcc -Vgcc_ntox86_64 -O2 -o ipc-server server.c
  *
  * QNX APIs used: name_attach / name_detach, MsgReceive, MsgReply, MsgError,
- * setprio (sys/neutrino.h, sys/dispatch.h). Runs on QNX 8.0.0 x86_64.
+ * SchedSet (sys/neutrino.h, sys/dispatch.h, sched.h). Runs on QNX 8.0.0 x86_64.
+ * NOTE (validated 7 Dec 2026 against real SDP 8.0 headers): the old
+ * setprio() API no longer exists in QNX 8.0 -- use SchedSet() instead.
  */
 #include <errno.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +28,18 @@ typedef struct {
     int32_t sum;
 } rep_t;
 
+/* Best effort: run at fixed FIFO priority 10 so bench numbers are
+ * stable. Failure is non-fatal (e.g. non-root). */
+static void set_fifo_prio(void)
+{
+    struct sched_param sp;
+    sp.sched_priority = 10;
+    if (SchedSet(0, 0, SCHED_FIFO, &sp) == -1) {
+        fprintf(stderr, "ipc-server: SchedSet failed (%s), continuing\n",
+                strerror(errno));
+    }
+}
+
 int main(void)
 {
     name_attach_t *attach = name_attach(NULL, "ipc-kit", 0);
@@ -33,12 +48,7 @@ int main(void)
         return 1;
     }
 
-    /* Best effort: run the server at a fixed FIFO priority so bench
-     * numbers are stable. Failure is non-fatal (e.g. non-root). */
-    if (setprio(0, 10) == -1) {
-        fprintf(stderr, "ipc-server: setprio failed (%s), continuing\n",
-                strerror(errno));
-    }
+    set_fifo_prio();
 
     printf("ipc-server: ready name=ipc-kit chid=%d pid=%d\n",
            attach->chid, (int)getpid());

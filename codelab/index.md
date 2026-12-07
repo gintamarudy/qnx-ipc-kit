@@ -163,14 +163,28 @@ ssh -p 2222 root@localhost '/tmp/ipc-client -q'
 ./qnx-ipc-kit bench -n 1000
 ```
 
-Example output (your numbers will differ — see the warning below):
+Measured output — real run, 7 Dec 2026 (QEMU 8.2.2, no KVM/TCG,
+guest 256 MB, host VM, QNX SDP 8.0.0, `bench-20261207-1000.json`):
 
 ```
 bench service=ipc-kit rounds=1000 unit=us
-  min=42.10 p50=58.30 p99=121.40 max=310.20 mean=61.05
-  histogram (us): <10:0 <25:0 <50:120 <100:700 <250:170 <500:10 <1000:0 <2500:0 <5000:0 <10000:0 >=10000:0
+  min=54.99 p50=58.50 p99=103.36 max=512.88 mean=61.60
+  histogram (us): <10:0 <25:0 <50:0 <100:988 <250:10 <500:1 <1000:1 <2500:0 <5000:0 <10000:0 >=10000:0
 wrote bench.json
 ```
+
+A repeat run on the same setup shows the spread you should expect
+under emulation — the median barely moves, the tail does
+(`bench-20261207-1000-run2.json`, host was busy during this run):
+
+```
+bench service=ipc-kit rounds=1000 unit=us
+  min=50.51 p50=72.73 p99=2883.77 max=7989.83 mean=171.07
+  histogram (us): <10:0 <25:0 <50:0 <100:829 <250:120 <500:10 <1000:6 <2500:16 <5000:18 <10000:1 >=10000:0
+```
+
+Your numbers will differ — see the warning below. Quote the
+distribution (p50/p99), never a single run.
 
 Each sample is one full round-trip, timed with
 `clock_gettime(CLOCK_MONOTONIC)` around `MsgSend`: client → kernel →
@@ -193,7 +207,7 @@ numbers plus the histogram, for comparing runs.
    (`-s` is not wired into the server yet — add an `argv[1]` name
    argument) and race two clients against it.
 3. **Priorities.** The demo pins both processes at FIFO priority 10
-   with `setprio`. Change the client to priority 5 and the server to
+   with `SchedSet` (`SCHED_FIFO`). Change the client to priority 5 and the server to
    20, re-run, and watch what happens to p99 when a background
    `while` loop burns CPU in the guest.
 4. **Break it, then read the error.** Kill the server mid-bench and
@@ -218,6 +232,6 @@ numbers plus the histogram, for comparing runs.
   the same JSON report is produced without QNX at all.
 - The QNX 8.0 documentation for every call used here:
   `name_attach`, `name_open`, `ChannelCreate`, `MsgSend`,
-  `MsgReceive`, `MsgReply`, `MsgError`, `ConnectAttach`, `setprio`.
+  `MsgReceive`, `MsgReply`, `MsgError`, `ConnectAttach`, `SchedSet`.
 - Try the same service on a second CPU: give the server and client
   different runmasks and watch the latency distribution change.

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +79,17 @@ static void usage(const char *prog)
         prog);
 }
 
+/* Best effort: run at fixed FIFO priority 10 so bench numbers are
+ * stable. Returns 0 on success, -1 on failure (non-fatal).
+ * NOTE (validated 7 Dec 2026 against real SDP 8.0 headers): the old
+ * setprio() API no longer exists in QNX 8.0 -- use SchedSet(). */
+static int set_fifo_prio(void)
+{
+    struct sched_param sp;
+    sp.sched_priority = 10;
+    return SchedSet(0, 0, SCHED_FIFO, &sp);
+}
+
 int main(int argc, char **argv)
 {
     const char *service = "ipc-kit";
@@ -120,8 +132,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (setprio(0, 10) == -1) {
-        fprintf(stderr, "ipc-client: setprio failed (%s), continuing\n",
+    if (set_fifo_prio() == -1) {
+        fprintf(stderr, "ipc-client: SchedSet failed (%s), continuing\n",
                 strerror(errno));
     }
 
