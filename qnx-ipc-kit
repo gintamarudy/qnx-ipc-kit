@@ -436,6 +436,30 @@ def qemu_running(vmdir):
         return False
 
 
+def wait_for_boot_complete(vmdir, timeout=180):
+    """Wait for 'Startup complete' in the QEMU serial log.
+
+    The '#' prompt on the serial console appears BEFORE the guest has
+    finished booting (filesystems still mounting): setup lines sent at
+    that point fail (mkdir not found, /data not mounted yet -- hit
+    7 Dec 2026: the sshd fix-up silently failed and SSH never came up).
+    The boot script prints 'Startup complete' once the guest is ready.
+    Returns True if the marker was seen, False on timeout (the caller
+    proceeds anyway; the SSH probe loop is the real gate).
+    """
+    log_path = os.path.join(vmdir, "output", "serial.log")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(log_path, "rb") as fh:
+                if b"Startup complete" in fh.read():
+                    return True
+        except OSError:
+            pass
+        time.sleep(2)
+    return False
+
+
 def wait_for_serial_prompt(vmdir, timeout=240):
     """Wait for the QNX console '#' prompt on the serial socket."""
     sock_path = os.path.join(vmdir, "output", "serial.sock")
@@ -490,6 +514,9 @@ def serial_send(s, lines, settle=0.15):
 
 def ensure_ssh(vmdir, timeout=180):
     """Boot-time sshd fix-up over the serial console, then probe SSH."""
+    if not wait_for_boot_complete(vmdir):
+        print("qnx-ipc-kit: boot marker not seen, trying setup anyway",
+              file=sys.stderr)
     s = wait_for_serial_prompt(vmdir)
     if s is None:
         print("qnx-ipc-kit: no serial console prompt", file=sys.stderr)
